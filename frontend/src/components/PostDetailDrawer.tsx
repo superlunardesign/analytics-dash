@@ -162,6 +162,9 @@ export function PostDetailDrawer({ post, loading, onClose, onSaved }: PostDetail
               <img
                 src={post.thumbnail_url}
                 alt=""
+                // See PostsTable.tsx -- TikTok's CDN blocks hotlinked
+                // requests that carry a Referer from another origin.
+                referrerPolicy="no-referrer"
                 style={{ width: "100%", borderRadius: 10, marginBottom: 16, objectFit: "cover", maxHeight: 280 }}
               />
             )}

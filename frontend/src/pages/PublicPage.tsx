@@ -1,3 +1,4 @@
+import Clarity from "@microsoft/clarity";
 import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { getPublicPage, logPublicClick } from "../api";
@@ -15,17 +16,32 @@ const CLARITY_PROJECT_ID = import.meta.env.VITE_CLARITY_PROJECT_ID as string | u
 // Unlike the social-preview <meta> tags (baked in at build time -- see
 // scripts/inject-social-meta.mjs -- because link-unfurler bots never run
 // JS), Clarity only needs to run in a real visitor's browser, so it's
-// injected right here at runtime instead. That means it only ever loads
-// when this component actually renders (never on the /builder/* dashboard
-// routes), works on the single shared frontend deploy with nothing more
-// than one env var, and needs no second dedicated static site the way the
-// social tags do.
+// loaded right here at runtime instead, via Microsoft's own @microsoft/clarity
+// package (same clarity.ms script under the hood, just officially
+// maintained/typed instead of a hand-copied snippet). That means it only
+// ever loads when this component actually renders (never on the
+// /builder/* dashboard routes), works on the single shared frontend
+// deploy with nothing more than one env var, and needs no second
+// dedicated static site the way the social tags do.
+//
+// Logs to the console either way (visible in the live site's devtools,
+// not just here) -- if VITE_CLARITY_PROJECT_ID was never actually set on
+// Render, or wasn't set *before* the last build (Vite bakes env vars in
+// at build time, so adding the var alone doesn't do anything without a
+// fresh deploy after it), this tells you immediately instead of silently
+// doing nothing. An ad blocker/privacy extension blocking clarity.ms
+// (common -- many ship it blocked by default) would still show the
+// "Loading Clarity" log but the actual network request would fail or
+// never fire; check the Network tab for a request to clarity.ms if the
+// log says it should be loading but Clarity's dashboard still shows
+// nothing after a few minutes.
 function loadClarity() {
-  if (!CLARITY_PROJECT_ID || document.getElementById("ms-clarity")) return;
-  const script = document.createElement("script");
-  script.id = "ms-clarity";
-  script.text = `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window, document, "clarity", "script", "${CLARITY_PROJECT_ID}");`;
-  document.head.appendChild(script);
+  if (!CLARITY_PROJECT_ID) {
+    console.warn("[clarity] VITE_CLARITY_PROJECT_ID is not set in this build -- Clarity will not load.");
+    return;
+  }
+  console.log("[clarity] Loading Clarity with project id", CLARITY_PROJECT_ID);
+  Clarity.init(CLARITY_PROJECT_ID);
 }
 
 export function PublicPage({ slugOverride }: PublicPageProps = {}) {

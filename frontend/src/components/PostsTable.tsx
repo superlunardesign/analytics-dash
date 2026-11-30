@@ -46,6 +46,11 @@ function PostCell({ post }: { post: Post }) {
         <img
           src={post.thumbnail_url}
           alt=""
+          // TikTok's CDN 403s an image request that carries a Referer header
+          // from any non-tiktok.com origin (hotlink protection) -- dropping
+          // the Referer entirely is what makes these actually load here.
+          // Harmless for Instagram's CDN, which doesn't check it either way.
+          referrerPolicy="no-referrer"
           style={{ width: 40, height: 40, borderRadius: 6, objectFit: "cover", flexShrink: 0 }}
         />
       ) : (
