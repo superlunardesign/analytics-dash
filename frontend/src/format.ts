@@ -28,14 +28,20 @@ export function formatDate(value: string | null | undefined): string {
   return new Date(value).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
 }
 
-// For a plain "YYYY-MM-DD" day (no time component), e.g. a Page Visits
-// chart bucket. `new Date("2026-11-21")` parses that as UTC midnight,
-// which toLocaleDateString() then renders in the browser's local
-// timezone -- shifting the displayed day back by one for any timezone
-// behind UTC. Parsing the components directly avoids that shift.
+// For a day used as a chart bucket/tick -- either a plain "YYYY-MM-DD"
+// (e.g. the builder's Page Visits chart) or a full ISO datetime (e.g.
+// WebsiteTrafficPanel's DailyTraffic.date, which Pydantic serializes as
+// "2026-12-15T00:00:00+00:00" since its backend field is a real
+// datetime, not a date). Slicing to the first 10 characters gets the
+// plain date out of either shape before parsing.
+//
+// `new Date("2026-11-21")` parses that as UTC midnight, which
+// toLocaleDateString() then renders in the browser's local timezone --
+// shifting the displayed day back by one for any timezone behind UTC.
+// Parsing the components directly avoids that shift.
 export function formatDayLabel(value: string | null | undefined): string {
   if (!value) return "—";
-  const [year, month, day] = value.split("-").map(Number);
+  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
   if (!year || !month || !day) return "—";
   return new Date(year, month - 1, day).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
 }

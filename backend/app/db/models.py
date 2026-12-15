@@ -76,7 +76,7 @@ class Post(Base):
     __table_args__ = (UniqueConstraint("platform", "external_media_id", name="uq_post_platform_external_id"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
-    account_id: Mapped[str] = mapped_column(String, ForeignKey("accounts.id"), nullable=False)
+    account_id: Mapped[str] = mapped_column(String, ForeignKey("accounts.id"), nullable=False, index=True)
     platform: Mapped[Platform] = mapped_column(Enum(Platform), nullable=False)
     external_media_id: Mapped[str] = mapped_column(String, nullable=False)
 
@@ -88,7 +88,7 @@ class Post(Base):
     caption: Mapped[str | None] = mapped_column(Text, nullable=True)
     permalink: Mapped[str | None] = mapped_column(String, nullable=True)
     thumbnail_url: Mapped[str | None] = mapped_column(String, nullable=True)
-    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
     # Auto-detected topic/category. Populated by a future classification pass; null until then.
     topic: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -135,7 +135,7 @@ class PostMetricSnapshot(Base):
     __tablename__ = "post_metric_snapshots"
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
-    post_id: Mapped[str] = mapped_column(String, ForeignKey("posts.id"), nullable=False)
+    post_id: Mapped[str] = mapped_column(String, ForeignKey("posts.id"), nullable=False, index=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, index=True)
 
     views: Mapped[int | None] = mapped_column(Integer, nullable=True)
