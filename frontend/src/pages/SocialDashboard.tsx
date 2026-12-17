@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getInstagramStatus,
   getPost,
@@ -86,7 +86,17 @@ export function SocialDashboard() {
     }
   }, []);
 
+  // Picking a new filter (type, date range, tab) while a previous fetch for
+  // the old filters is still in flight can let that older request resolve
+  // *after* the new one -- the network makes no promise about response
+  // order matching request order. Without this, the table would silently
+  // revert to the older, less-filtered result the instant it arrived,
+  // looking exactly like the new filter had no effect. Only the response
+  // from the most recently issued request is ever applied.
+  const postsRequestId = useRef(0);
+
   const refreshPosts = useCallback(async () => {
+    const requestId = ++postsRequestId.current;
     setPostsLoading(true);
     try {
       // The Saved tab is a stable personal collection -- it ignores the
@@ -106,9 +116,10 @@ export function SocialDashboard() {
               limit: 200,
             }
       );
+      if (requestId !== postsRequestId.current) return;
       setPosts(res.items);
     } finally {
-      setPostsLoading(false);
+      if (requestId === postsRequestId.current) setPostsLoading(false);
     }
   }, [sortBy, order, mediaProductType, dateWindow, postsTab]);
 

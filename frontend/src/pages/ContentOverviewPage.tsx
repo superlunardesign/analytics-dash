@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getInstagramStatus,
   getPageVisits,
@@ -93,7 +93,15 @@ export function ContentOverviewPage() {
     [trafficCustomRange, trafficPreset]
   );
 
+  // See SocialDashboard.tsx's identical guard -- switching the type filter
+  // or tab while a previous fetch is still in flight can let that older
+  // request's response land after the newer one, silently reverting the
+  // table to the old, less-filtered result. Only the most recently issued
+  // request's response is ever applied.
+  const postsRequestId = useRef(0);
+
   const refreshPosts = useCallback(async () => {
+    const requestId = ++postsRequestId.current;
     setPostsLoading(true);
     try {
       const res = await listPosts(
@@ -101,9 +109,10 @@ export function ContentOverviewPage() {
           ? { brand: "tinasuze", sort_by: sortBy, order, is_saved: true, limit: 200 }
           : { brand: "tinasuze", sort_by: sortBy, order, media_product_type: mediaProductType || undefined, limit: 200 }
       );
+      if (requestId !== postsRequestId.current) return;
       setPosts(res.items);
     } finally {
-      setPostsLoading(false);
+      if (requestId === postsRequestId.current) setPostsLoading(false);
     }
   }, [sortBy, order, mediaProductType, postsTab]);
 
