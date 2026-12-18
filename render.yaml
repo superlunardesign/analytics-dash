@@ -2,7 +2,11 @@ databases:
   - name: analytics-dash-db
     databaseName: analytics_dash
     user: analytics_dash
-    plan: free
+    # Matches the plan this database was actually upgraded to in Render's
+    # dashboard -- leaving this as "free" here is what made Blueprint sync
+    # try to downgrade the real database to match the file and refuse the
+    # whole sync instead.
+    plan: basic-256mb
 
 services:
   - type: web
