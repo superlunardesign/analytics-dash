@@ -69,6 +69,20 @@ services:
         sync: false
       - key: WIX_WEBHOOK_PUBLIC_KEY
         sync: false
+      # TikTok developer app -- see README.md. The same two values need to
+      # be set again on analytics-dash-sync below (it mints its own
+      # refreshed access tokens the same way), same reasoning as
+      # TOKEN_ENCRYPTION_KEY/META_APP_ID above -- missing on one or the
+      # other isn't a hard stop here (Connect TikTok and the per-request
+      # OAuth calls this service makes work fine with just this one set),
+      # it just fails silently later, specifically on analytics-dash-sync's
+      # own next scheduled token refresh.
+      - key: TIKTOK_CLIENT_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_SECRET
+        sync: false
+      - key: TIKTOK_REDIRECT_URI
+        sync: false
       # Supabase Storage (creator page builder image uploads) -- see
       # README.md. Only used by this web service, not the sync cron job.
       - key: SUPABASE_URL
@@ -114,6 +128,17 @@ services:
       - key: WIX_APP_ID
         sync: false
       - key: WIX_APP_SECRET
+        sync: false
+      # Must match analytics-dash-api exactly -- this is the actual
+      # missing piece that broke TikTok token refresh here specifically
+      # (confirmed from this service's own cron logs: "invalid_request /
+      # request parameters are malformed" on every refresh attempt, for
+      # every connected TikTok account, while Instagram/Wix synced fine in
+      # the same run) -- these were never added here even though
+      # README.md already said to.
+      - key: TIKTOK_CLIENT_KEY
+        sync: false
+      - key: TIKTOK_CLIENT_SECRET
         sync: false
 
   - type: web
