@@ -34,9 +34,14 @@ Streamable HTTP app:
    is gated by the same MCP_AUTH_TOKEN as a login password rather than
    real per-user accounts, since this is still one person's own
    private data, not a multi-tenant service. Issued codes/tokens are
-   kept in memory only -- they don't survive a restart, so a reconnect
-   would be needed after one, but that's an acceptable trade for not
-   running a real persistent token store for a single-user tool.
+   persisted in two small tables in the same Postgres database (created
+   on startup if missing) rather than kept in memory -- Render can run
+   more than one instance of a web service behind its load balancer
+   (confirmed from this server's own logs: a /token call and the very
+   next /mcp call landed on different processes, so an in-memory store
+   made the token issued by one invisible to the other), so anything
+   that has to be seen by whichever instance handles the next request
+   has to live outside any single process.
 """
 
 from __future__ import annotations
@@ -45,13 +50,13 @@ import base64
 import hashlib
 import os
 import secrets
-import time
 from datetime import date, datetime
 from urllib.parse import urlencode
 
 import psycopg2
 import psycopg2.extras
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
@@ -64,31 +69,18 @@ if DATABASE_URL.startswith("postgres://"):
 AUTH_TOKEN = os.environ["MCP_AUTH_TOKEN"]
 
 # The server's own externally-reachable base URL -- needed both as the
-# OAuth issuer and because the metadata documents below have to hand out
-# absolute, not relative, endpoint URLs. Render always sets this.
-BASE_URL = f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}" if os.environ.get("RENDER_EXTERNAL_HOSTNAME") else "http://localhost:8080"
+# OAuth issuer (the metadata documents below have to hand out absolute,
+# not relative, endpoint URLs) and for the transport-security host
+# allowlist just below (without it, the SDK's own DNS-rebinding
+# protection rejects every request with a 421, not recognizing this
+# server's real hostname as one it should accept -- also confirmed from
+# this server's own logs).
+RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+BASE_URL = f"https://{RENDER_EXTERNAL_HOSTNAME}" if RENDER_EXTERNAL_HOSTNAME else "http://localhost:8080"
 
 CLIENT_ID = "superlunar-analytics-mcp"
 AUTH_CODE_TTL_SECONDS = 300
 ACCESS_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 365  # a year -- see the no-refresh-token note below.
-
-# In-memory only; see the module docstring. {code: {..., "exp": ts}}
-_auth_codes: dict[str, dict] = {}
-# {token: exp_ts}
-_issued_tokens: dict[str, float] = {}
-
-
-def _issue_token() -> str:
-    token = secrets.token_urlsafe(32)
-    _issued_tokens[token] = time.time() + ACCESS_TOKEN_TTL_SECONDS
-    return token
-
-
-def _token_is_valid(token: str) -> bool:
-    if token == AUTH_TOKEN:
-        return True
-    exp = _issued_tokens.get(token)
-    return exp is not None and exp > time.time()
 
 # Only Superlunar for now -- Tinasuze's content/leads aren't relevant to
 # "what drives project/audit leads," and mixing them in would just be
@@ -102,7 +94,12 @@ def _query(sql: str, params: tuple = ()) -> list[dict]:
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(sql, params)
-            return [dict(row) for row in cur.fetchall()]
+            if cur.description is None:  # DDL/INSERT/DELETE with no RETURNING
+                conn.commit()
+                return []
+            rows = [dict(row) for row in cur.fetchall()]
+            conn.commit()
+            return rows
     finally:
         conn.close()
 
@@ -111,6 +108,60 @@ def _parse_date(value: str | None) -> date | None:
     if not value:
         return None
     return datetime.fromisoformat(value).date()
+
+
+# Separate tables from the main app's own schema (prefixed mcp_) --
+# this server only ever reads the main app's tables and only ever
+# writes its own, so there's no risk of the two colliding or needing to
+# stay in migration-lockstep with the backend's Alembic chain.
+_query("""
+    CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+        code TEXT PRIMARY KEY,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT,
+        code_challenge_method TEXT,
+        expires_at TIMESTAMPTZ NOT NULL
+    )
+""")
+_query("""
+    CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+        token TEXT PRIMARY KEY,
+        expires_at TIMESTAMPTZ NOT NULL
+    )
+""")
+
+
+def _store_auth_code(code: str, redirect_uri: str, code_challenge: str | None, code_challenge_method: str) -> None:
+    _query(
+        "INSERT INTO mcp_oauth_codes (code, redirect_uri, code_challenge, code_challenge_method, expires_at) "
+        "VALUES (%s, %s, %s, %s, now() + %s * interval '1 second')",
+        (code, redirect_uri, code_challenge, code_challenge_method, AUTH_CODE_TTL_SECONDS),
+    )
+
+
+def _consume_auth_code(code: str) -> dict | None:
+    """Atomically fetches and deletes the code in one statement -- a
+    second attempt to use the same code (a retry, or an actual replay)
+    can never see a row that's already gone, so one-time-use holds even
+    across concurrent requests on different instances."""
+    rows = _query("DELETE FROM mcp_oauth_codes WHERE code = %s AND expires_at > now() RETURNING *", (code,))
+    return rows[0] if rows else None
+
+
+def _issue_token() -> str:
+    token = secrets.token_urlsafe(32)
+    _query(
+        "INSERT INTO mcp_oauth_tokens (token, expires_at) VALUES (%s, now() + %s * interval '1 second')",
+        (token, ACCESS_TOKEN_TTL_SECONDS),
+    )
+    return token
+
+
+def _token_is_valid(token: str) -> bool:
+    if token == AUTH_TOKEN:
+        return True
+    rows = _query("SELECT 1 FROM mcp_oauth_tokens WHERE token = %s AND expires_at > now()", (token,))
+    return bool(rows)
 
 
 mcp = MCPServer(
@@ -302,12 +353,7 @@ async def _authorize_post(request: Request):
         return HTMLResponse(_login_form_html(params, error="Wrong token -- try again."), status_code=401)
 
     code = secrets.token_urlsafe(32)
-    _auth_codes[code] = {
-        "exp": time.time() + AUTH_CODE_TTL_SECONDS,
-        "redirect_uri": redirect_uri,
-        "code_challenge": code_challenge,
-        "code_challenge_method": code_challenge_method,
-    }
+    _store_auth_code(code, redirect_uri, code_challenge, code_challenge_method)
     query = {"code": code}
     if state is not None:
         query["state"] = state
@@ -322,8 +368,8 @@ async def _token(request: Request) -> JSONResponse:
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
 
     code = form.get("code", "")
-    entry = _auth_codes.pop(code, None)
-    if not entry or entry["exp"] < time.time():
+    entry = _consume_auth_code(code)
+    if not entry:
         return JSONResponse({"error": "invalid_grant"}, status_code=400)
     if entry["redirect_uri"] != form.get("redirect_uri"):
         return JSONResponse({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400)
@@ -386,7 +432,16 @@ mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])(_oaut
 mcp.custom_route("/.well-known/oauth-protected-resource/mcp", methods=["GET"])(_oauth_protected_resource_metadata)
 mcp.custom_route("/mcp/.well-known/oauth-protected-resource", methods=["GET"])(_oauth_protected_resource_metadata)
 
-_mcp_app = mcp.streamable_http_app()
+# Without this, the SDK's default DNS-rebinding protection only
+# recognizes localhost/127.0.0.1 as a valid Host header and rejects
+# every real request with a 421 -- see the module docstring.
+_transport_security = TransportSecuritySettings(
+    allowed_hosts=[RENDER_EXTERNAL_HOSTNAME, "localhost", "localhost:8080", "127.0.0.1:8080"]
+    if RENDER_EXTERNAL_HOSTNAME
+    else ["localhost:8080", "127.0.0.1:8080"],
+    allowed_origins=["*"],
+)
+_mcp_app = mcp.streamable_http_app(transport_security=_transport_security)
 
 # Paths handled above that must stay reachable without the bearer-token
 # check -- OAuth clients hit these *to obtain* a token in the first

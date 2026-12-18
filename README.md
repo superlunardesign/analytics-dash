@@ -189,9 +189,13 @@ Auth works two ways, both checked on every request except `/healthz`:
    `MCP_AUTH_TOKEN` again as a login password -- not real OAuth-spec
    multi-user auth, since this is still one person's own private
    connector to their own data, just shaped the way ChatGPT's UI expects.
-   Issued codes/tokens live in memory only, so they don't survive a
-   service restart -- reconnecting the ChatGPT connector again fixes
-   that if it ever happens.
+   Issued codes/tokens are stored in two small tables in the same
+   Postgres database (`mcp_oauth_codes`, `mcp_oauth_tokens`, created on
+   startup if missing) rather than kept in process memory -- Render can
+   run more than one instance of a web service behind its load
+   balancer, so a token minted by whichever instance handled `/token`
+   has to be visible to whichever different instance handles the next
+   `/mcp` call, which an in-memory store can't guarantee.
 
 Superlunar-only for now (Tinasuze's content doesn't move Superlunar's
 own leads, so mixing it in would just be noise for this specific
