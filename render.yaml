@@ -113,6 +113,26 @@ services:
         sync: false
 
   - type: web
+    name: analytics-dash-mcp
+    runtime: python
+    rootDir: mcp_server
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATABASE_URL
+        fromDatabase:
+          name: analytics-dash-db
+          property: connectionString
+      # The shared bearer token Claude/ChatGPT (or anything else) must send
+      # as "Authorization: Bearer <value>" to use this -- see README.md for
+      # how to generate one and where to paste it when adding the connector.
+      - key: MCP_AUTH_TOKEN
+        sync: false
+
+  - type: web
     name: analytics-dash-frontend
     runtime: static
     rootDir: frontend

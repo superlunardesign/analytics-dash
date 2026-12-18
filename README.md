@@ -35,6 +35,10 @@ render.yaml Render Blueprint: Postgres + API + cron sync job + static site
   traffic/form-submission data (older days don't change, so it doesn't
   re-fetch everything every time).
 - **`analytics-dash-frontend`** (Render Static Site) is the dashboard UI.
+- **`analytics-dash-mcp`** (Render Web Service) is a separate, read-only
+  [MCP](https://modelcontextprotocol.io) server so an LLM (Claude,
+  ChatGPT, etc.) can query Superlunar's posts/leads/traffic directly --
+  see section 5.
 - **`analytics-dash-db`** (Render Postgres) holds everything.
 
 ## 1. Create a Meta developer app (one-time)
@@ -156,11 +160,64 @@ dashboard:
    REST endpoint for reading results, only for triggering) -- the same
    way that app's own MCP server reads them.
 
-## 5. Deploy to Render
+## 5. Connect an LLM (Claude, ChatGPT, or anything else that speaks MCP)
+
+`mcp_server/` is a small, separate read-only [MCP](https://modelcontextprotocol.io)
+server exposing Superlunar's own posts/metrics, Wix leads (form
+submissions), and website traffic -- so an LLM can reason over "which
+content brought in project/audit leads" directly from a chat, rather
+than you eyeballing the traffic chart.
+
+It's a separate Render service from `analytics-dash-api` on purpose:
+the `mcp` package's current major version needs a much newer
+starlette/pydantic than the API's pinned versions tolerate, and
+bumping those shared pins just for this would risk the whole dashboard
+for an unrelated feature. It reads the same Postgres database directly
+over a raw SQL connection (not the backend's ORM models), so there's no
+shared Python dependency surface between the two services at all.
+
+Auth is one shared bearer token you set yourself (`MCP_AUTH_TOKEN`),
+checked on every request except `/healthz` -- not the OAuth flow the
+MCP spec describes for public multi-user connectors, which would mean
+running an actual OAuth authorization server for what is, here, one
+person's own private connector to their own data.
+
+Superlunar-only for now (Tinasuze's content doesn't move Superlunar's
+own leads, so mixing it in would just be noise for this specific
+question) -- see `mcp_server/server.py`'s `BRAND` constant if that
+changes later.
+
+**Setup, after deploying `analytics-dash-mcp` (see the next section):**
+
+1. Generate a token: `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+2. Set it as `MCP_AUTH_TOKEN` on the `analytics-dash-mcp` service and redeploy.
+3. In Claude (claude.ai → Settings → Connectors → Add custom connector,
+   or the equivalent in Claude Code's own connector settings), add the
+   service's URL with `/mcp` on the end (e.g.
+   `https://analytics-dash-mcp.onrender.com/mcp`), and paste the token
+   wherever it asks for a bearer token / API key / custom header
+   (`Authorization: Bearer <token>`).
+4. In ChatGPT, the equivalent is adding a custom connector (under
+   Settings → Connectors, naming varies and has moved around) with the
+   same URL and the same bearer token.
+
+The exact steps/wording in either product's UI can change without
+notice -- if a step above doesn't match what you see, the two things
+that matter are: the full server URL ending in `/mcp`, and the token
+going in as an `Authorization: Bearer` header somewhere in that UI.
+
+Three tools are exposed: `list_posts`, `list_leads`,
+`get_daily_traffic` -- each takes an optional date range, so you can
+ask something like "what did we post in the week before each Project
+Inquiry submission this quarter" and let the model pull both sides and
+look for a pattern itself, rather than this server trying to
+precompute "the" correlation for you.
+
+## 6. Deploy to Render
 
 1. Push this repo to GitHub/GitLab and create a new **Blueprint** in Render
    pointing at it -- Render will read `render.yaml` and provision the
-   database, API, cron job, and static site.
+   database, API, cron job, MCP server, and static site.
 2. Generate an encryption key locally:
    `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
 3. On **both** the `analytics-dash-api` service and the `analytics-dash-sync`
@@ -196,7 +253,7 @@ dashboard:
 Note: Render has no free tier for cron jobs (~$1/month minimum on the
 cheapest paid plan); the API and static site do run on the free plan.
 
-## 6. Local development
+## 7. Local development
 
 Backend:
 
@@ -225,6 +282,21 @@ with `python sync_cron.py` from `backend/`.
 Testing the Wix webhook locally requires a public URL (Wix can't reach
 `localhost`) -- use a tunnel tool (e.g. ngrok) and point the app's webhook
 Callback URL at the tunnel's address while developing.
+
+MCP server (own venv -- deliberately not installed alongside the backend's,
+see section 5):
+
+```bash
+cd mcp_server
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+MCP_AUTH_TOKEN=dev-token DATABASE_URL=postgresql://localhost/analytics_dash python server.py
+```
+
+A local LLM client won't be able to reach `localhost` either -- this is
+mainly for checking the tools/queries themselves (e.g. with the `mcp`
+package's own client, or a raw `curl -H "Authorization: Bearer dev-token"`
+against `/mcp`) before deploying.
 
 ## Notes on what's actually available from Instagram
 

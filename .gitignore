@@ -1,5 +1,6 @@
 # Python
 backend/.venv/
+mcp_server/.venv/
 backend/__pycache__/
 backend/**/__pycache__/
 backend/*.db
