@@ -176,11 +176,22 @@ for an unrelated feature. It reads the same Postgres database directly
 over a raw SQL connection (not the backend's ORM models), so there's no
 shared Python dependency surface between the two services at all.
 
-Auth is one shared bearer token you set yourself (`MCP_AUTH_TOKEN`),
-checked on every request except `/healthz` -- not the OAuth flow the
-MCP spec describes for public multi-user connectors, which would mean
-running an actual OAuth authorization server for what is, here, one
-person's own private connector to their own data.
+Auth works two ways, both checked on every request except `/healthz`:
+
+1. A shared bearer token you set yourself (`MCP_AUTH_TOKEN`) -- paste it
+   straight into any connector UI that just takes a token/API key (this
+   is what Claude's custom connector setup offers).
+2. A minimal hand-rolled OAuth 2.1 authorization-code + PKCE flow (see
+   `mcp_server/server.py`) -- for ChatGPT's custom MCP connector, which
+   (as of this writing) only offers "No authentication" or a real OAuth
+   handshake, with no field to just paste a static token. It's a single
+   fixed public client, no client secret, and `/authorize` just asks for
+   `MCP_AUTH_TOKEN` again as a login password -- not real OAuth-spec
+   multi-user auth, since this is still one person's own private
+   connector to their own data, just shaped the way ChatGPT's UI expects.
+   Issued codes/tokens live in memory only, so they don't survive a
+   service restart -- reconnecting the ChatGPT connector again fixes
+   that if it ever happens.
 
 Superlunar-only for now (Tinasuze's content doesn't move Superlunar's
 own leads, so mixing it in would just be noise for this specific
@@ -197,9 +208,18 @@ changes later.
    `https://analytics-dash-mcp.onrender.com/mcp`), and paste the token
    wherever it asks for a bearer token / API key / custom header
    (`Authorization: Bearer <token>`).
-4. In ChatGPT, the equivalent is adding a custom connector (under
-   Settings → Connectors, naming varies and has moved around) with the
-   same URL and the same bearer token.
+4. In ChatGPT (Settings → Connectors → Create → Add custom MCP server,
+   naming/location may move around): set the **Server URL** to the same
+   `/mcp` URL, and for **Authentication**, choose the OAuth option --
+   if it asks you to register a client yourself ("User-Defined OAuth
+   Client" or similar), use:
+   - **OAuth client ID**: `superlunar-analytics-mcp`
+   - **OAuth client secret**: leave blank
+   - **Token endpoint auth method**: `none`
+
+   When ChatGPT opens the authorize page, it'll ask for a password --
+   that's `MCP_AUTH_TOKEN` again, typed in rather than pasted into a
+   connector field.
 
 The exact steps/wording in either product's UI can change without
 notice -- if a step above doesn't match what you see, the two things

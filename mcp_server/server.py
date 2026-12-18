@@ -16,24 +16,44 @@ same DATABASE_URL.
 Read-only: every tool here is a SELECT. There is no tool that writes
 anything back.
 
-Auth: a single shared bearer token (MCP_AUTH_TOKEN), checked by a thin
-ASGI wrapper around the SDK's own Streamable HTTP app -- not the SDK's
-built-in OAuth resource-server support, which expects a real OAuth
-authorization server issuing the tokens (overkill for one person's own
-private connector to their own data). Paste the token into whichever
-header/field the connecting client's "custom connector" setup offers
-for a bearer token or API key.
+Auth, two ways, both checked by the same ASGI wrapper around the SDK's
+Streamable HTTP app:
+
+1. A static shared bearer token (MCP_AUTH_TOKEN) -- paste it directly
+   into any connector UI that just takes a bearer token/API key (e.g.
+   Claude's custom connector setup).
+2. A minimal OAuth 2.1 authorization-code + PKCE flow, implemented by
+   hand below (not the SDK's own OAuth resource-server support, which
+   expects an auth server to already exist elsewhere) -- for clients
+   like ChatGPT's custom MCP connector, which only offers "No
+   authentication" or a real OAuth handshake, with no field to just
+   paste a static token.
+
+   It's a single, fixed public client (CLIENT_ID below, no client
+   secret -- "none" as the token endpoint auth method), and /authorize
+   is gated by the same MCP_AUTH_TOKEN as a login password rather than
+   real per-user accounts, since this is still one person's own
+   private data, not a multi-tenant service. Issued codes/tokens are
+   kept in memory only -- they don't survive a restart, so a reconnect
+   would be needed after one, but that's an acceptable trade for not
+   running a real persistent token store for a single-user tool.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import secrets
+import time
 from datetime import date, datetime
+from urllib.parse import urlencode
 
 import psycopg2
 import psycopg2.extras
 from mcp.server.mcpserver import MCPServer
-from starlette.responses import PlainTextResponse
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 if DATABASE_URL.startswith("postgres://"):
@@ -42,6 +62,33 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 AUTH_TOKEN = os.environ["MCP_AUTH_TOKEN"]
+
+# The server's own externally-reachable base URL -- needed both as the
+# OAuth issuer and because the metadata documents below have to hand out
+# absolute, not relative, endpoint URLs. Render always sets this.
+BASE_URL = f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}" if os.environ.get("RENDER_EXTERNAL_HOSTNAME") else "http://localhost:8080"
+
+CLIENT_ID = "superlunar-analytics-mcp"
+AUTH_CODE_TTL_SECONDS = 300
+ACCESS_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 365  # a year -- see the no-refresh-token note below.
+
+# In-memory only; see the module docstring. {code: {..., "exp": ts}}
+_auth_codes: dict[str, dict] = {}
+# {token: exp_ts}
+_issued_tokens: dict[str, float] = {}
+
+
+def _issue_token() -> str:
+    token = secrets.token_urlsafe(32)
+    _issued_tokens[token] = time.time() + ACCESS_TOKEN_TTL_SECONDS
+    return token
+
+
+def _token_is_valid(token: str) -> bool:
+    if token == AUTH_TOKEN:
+        return True
+    exp = _issued_tokens.get(token)
+    return exp is not None and exp > time.time()
 
 # Only Superlunar for now -- Tinasuze's content/leads aren't relevant to
 # "what drives project/audit leads," and mixing them in would just be
@@ -217,18 +264,141 @@ async def _health(request):  # noqa: ARG001
     return PlainTextResponse("ok")
 
 
+def _login_form_html(params: dict, error: str | None = None) -> str:
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{v}">' for k, v in params.items())
+    error_html = f'<p style="color:#c0392b">{error}</p>' if error else ""
+    return f"""
+    <html><body style="font-family: sans-serif; max-width: 360px; margin: 80px auto;">
+      <h2>Superlunar Analytics</h2>
+      <p>Enter the access token to authorize this connection.</p>
+      {error_html}
+      <form method="POST">
+        {hidden}
+        <input type="password" name="token" placeholder="Access token" autofocus
+               style="width:100%; padding:8px; font-size:14px; margin-bottom:12px;">
+        <button type="submit" style="width:100%; padding:8px; font-size:14px;">Authorize</button>
+      </form>
+    </body></html>
+    """
+
+
+async def _authorize_get(request: Request) -> HTMLResponse:
+    return HTMLResponse(_login_form_html(dict(request.query_params)))
+
+
+async def _authorize_post(request: Request):
+    form = await request.form()
+    params = {k: v for k, v in form.items() if k != "token"}
+    token = form.get("token", "")
+
+    redirect_uri = params.get("redirect_uri")
+    state = params.get("state")
+    code_challenge = params.get("code_challenge")
+    code_challenge_method = params.get("code_challenge_method", "S256")
+
+    if not redirect_uri:
+        return PlainTextResponse("Missing redirect_uri", status_code=400)
+    if token != AUTH_TOKEN:
+        return HTMLResponse(_login_form_html(params, error="Wrong token -- try again."), status_code=401)
+
+    code = secrets.token_urlsafe(32)
+    _auth_codes[code] = {
+        "exp": time.time() + AUTH_CODE_TTL_SECONDS,
+        "redirect_uri": redirect_uri,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
+    }
+    query = {"code": code}
+    if state is not None:
+        query["state"] = state
+    return RedirectResponse(f"{redirect_uri}?{urlencode(query)}", status_code=302)
+
+
+async def _token(request: Request) -> JSONResponse:
+    form = await request.form()
+    grant_type = form.get("grant_type")
+
+    if grant_type != "authorization_code":
+        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
+
+    code = form.get("code", "")
+    entry = _auth_codes.pop(code, None)
+    if not entry or entry["exp"] < time.time():
+        return JSONResponse({"error": "invalid_grant"}, status_code=400)
+    if entry["redirect_uri"] != form.get("redirect_uri"):
+        return JSONResponse({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400)
+
+    if entry["code_challenge"]:
+        verifier = form.get("code_verifier", "")
+        digest = hashlib.sha256(verifier.encode()).digest()
+        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        if computed != entry["code_challenge"]:
+            return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
+
+    return JSONResponse(
+        {
+            "access_token": _issue_token(),
+            "token_type": "bearer",
+            "expires_in": ACCESS_TOKEN_TTL_SECONDS,
+        }
+    )
+
+
+async def _oauth_authorization_server_metadata(request: Request) -> JSONResponse:  # noqa: ARG001
+    return JSONResponse(
+        {
+            "issuer": BASE_URL,
+            "authorization_endpoint": f"{BASE_URL}/authorize",
+            "token_endpoint": f"{BASE_URL}/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+        }
+    )
+
+
+async def _oauth_protected_resource_metadata(request: Request) -> JSONResponse:  # noqa: ARG001
+    return JSONResponse(
+        {
+            "resource": f"{BASE_URL}/mcp",
+            "authorization_servers": [BASE_URL],
+        }
+    )
+
+
 mcp.custom_route("/healthz", methods=["GET"])(_health)
+mcp.custom_route("/authorize", methods=["GET"])(_authorize_get)
+mcp.custom_route("/authorize", methods=["POST"])(_authorize_post)
+mcp.custom_route("/token", methods=["POST"])(_token)
+mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(_oauth_authorization_server_metadata)
+mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])(_oauth_protected_resource_metadata)
 
 _mcp_app = mcp.streamable_http_app()
 
+# Paths handled above that must stay reachable without the bearer-token
+# check -- OAuth clients hit these *to obtain* a token in the first
+# place, and metadata discovery has no token to send at all yet.
+_PUBLIC_PATHS = {
+    "/healthz",
+    "/authorize",
+    "/token",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-protected-resource",
+}
+
 
 async def app(scope, receive, send):
-    """Bare ASGI wrapper enforcing the shared bearer token on every MCP
-    request. Only /healthz (used by Render itself) skips the check."""
-    if scope["type"] == "http" and scope["path"] != "/healthz":
+    """Bare ASGI wrapper enforcing bearer-token auth on every MCP request
+    (see _token_is_valid -- the static MCP_AUTH_TOKEN or anything issued
+    through the /authorize+/token flow above both work). The OAuth and
+    health-check routes themselves are exempted, for the reasons in
+    _PUBLIC_PATHS's comment."""
+    if scope["type"] == "http" and scope["path"] not in _PUBLIC_PATHS:
         headers = dict(scope.get("headers") or [])
         auth_header = headers.get(b"authorization", b"").decode()
-        if auth_header != f"Bearer {AUTH_TOKEN}":
+        token = auth_header.removeprefix("Bearer ")
+        if not _token_is_valid(token):
             response = PlainTextResponse("Unauthorized", status_code=401)
             await response(scope, receive, send)
             return
