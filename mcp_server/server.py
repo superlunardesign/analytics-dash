@@ -373,6 +373,18 @@ mcp.custom_route("/authorize", methods=["POST"])(_authorize_post)
 mcp.custom_route("/token", methods=["POST"])(_token)
 mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(_oauth_authorization_server_metadata)
 mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])(_oauth_protected_resource_metadata)
+# RFC 9728's own algorithm for a resource whose path isn't "/" inserts
+# ".well-known/oauth-protected-resource" right after the host and then
+# appends the resource's path -- i.e. "/.well-known/oauth-protected-
+# resource/mcp" for a resource at "/mcp", NOT the bare root path above.
+# Registering both: ChatGPT's own client tried this exact path (plus,
+# for good measure, "/mcp/.well-known/oauth-protected-resource", the
+# other convention some implementations use) and got a 401 from the
+# blanket auth check below instead of the metadata document, which is
+# what actually broke discovery -- confirmed from analytics-dash-mcp's
+# own request logs.
+mcp.custom_route("/.well-known/oauth-protected-resource/mcp", methods=["GET"])(_oauth_protected_resource_metadata)
+mcp.custom_route("/mcp/.well-known/oauth-protected-resource", methods=["GET"])(_oauth_protected_resource_metadata)
 
 _mcp_app = mcp.streamable_http_app()
 
@@ -385,6 +397,8 @@ _PUBLIC_PATHS = {
     "/token",
     "/.well-known/oauth-authorization-server",
     "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/mcp/.well-known/oauth-protected-resource",
 }
 
 
@@ -399,7 +413,17 @@ async def app(scope, receive, send):
         auth_header = headers.get(b"authorization", b"").decode()
         token = auth_header.removeprefix("Bearer ")
         if not _token_is_valid(token):
-            response = PlainTextResponse("Unauthorized", status_code=401)
+            # Per RFC 9728 / the MCP authorization spec, a 401 on a
+            # protected resource should point at its protected-resource
+            # metadata via WWW-Authenticate -- an OAuth-aware client's
+            # very first request here has no token yet by definition, and
+            # without this header some clients apparently treat that
+            # initial 401 as a hard failure rather than "go do OAuth."
+            response = PlainTextResponse(
+                "Unauthorized",
+                status_code=401,
+                headers={"WWW-Authenticate": f'Bearer resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource"'},
+            )
             await response(scope, receive, send)
             return
     await _mcp_app(scope, receive, send)
